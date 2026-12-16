@@ -65,6 +65,7 @@ void imprimirHex4(Print& p, uint16_t v);
 
 // -- Menu texts ---------------------------------------------------
 const char* const OPC_PROTOCOLO[] = { "PWM", "DShot150", "DShot300" };
+const char* const OPC_PWM[]        = { "Controlar", "Calibrar" };
 const char* const OPC_DSHOT[]     = { "Controlar", "Bipe no ESC", "Ativar 3D", "Desativar 3D" };
 const char* const OPC_DIRECAO[]   = { "Uni-dir", "Bi-dir" };
 
@@ -162,6 +163,36 @@ void ferramentaDShot(int acao) {
   delay(2500);
 }
 
+void esperarBotao() {
+  while (digitalRead(PIN_BUTTON_ESC) == LOW) delay(10);
+  while (digitalRead(PIN_BUTTON_ESC) == HIGH)  delay(10);
+  delay(50);
+  while (digitalRead(PIN_BUTTON_ESC) == LOW) delay(10);
+}
+
+void calibrarPWM() {
+  // Etapa 1: garante pino 8 em LOW antes de começar
+  saidaParar();
+  tela("SEM HELICE!", "Desligue o ESC", "", "Aperte o botao", "para iniciar");
+  esperarBotao();
+
+  // Etapa 2: liga o Timer4 em PWM e já coloca em 2000 us (máximo)
+  saidaIniciar(PROT_PWM, false);
+  saidaEscreverPWM(2000);
+  tela("PWM: 2000 us", "Ligue o ESC", "Aguarde bipes", "", "Aperte p/ min");
+  esperarBotao();
+
+  // Etapa 3: cai para 1000 us (mínimo)
+  saidaEscreverPWM(1000);
+  tela("PWM: 1000 us", "Aguarde bipes", "", "Aperte p/ sair", "");
+  esperarBotao();
+
+  // Etapa 4: desliga o sinal antes de voltar ao menu
+  saidaParar();
+  tela("Calibracao OK", "", "Desligue e", "religue o ESC", "");
+  delay(2500);
+}
+
 // ==============================================================
 //  Valor do sinal a partir do potenciometro
 //    PWM   -> microssegundos
@@ -242,6 +273,13 @@ void setup() {
         ferramentaDShot(acao);
         continue;
       }
+    }
+    else {
+      int acao = menuEscolher("PWM:", OPC_PWM, 2, 0);
+      if (acao != 0) {                     // ferramenta -> volta ao menu
+        calibrarPWM();
+        continue;  
+     }
     }
     break;
   }
