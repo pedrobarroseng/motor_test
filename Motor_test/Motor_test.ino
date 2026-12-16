@@ -41,7 +41,7 @@ const int PIN_POTENCIOMETRO = A0;
 const int PIN_ESC           = 8;    // usado dentro de saida_esc.cpp (OC4C)
 const int PIN_BUTTON_ESC    = 22;
 const int PIN_BUTTON_RESET  = 23;
-
+const int PIN_TRIGGER = 24;
 // -- Display: CLK, DIN, DC, CE, RST -----------------------------
 Adafruit_PCD8544 display = Adafruit_PCD8544(13, 12, 11, 10, 9);
 
@@ -163,6 +163,12 @@ void ferramentaDShot(int acao) {
   delay(2500);
 }
 
+void pulsarTrigger() {
+  digitalWrite(PIN_TRIGGER, HIGH);
+  delayMicroseconds(50);
+  digitalWrite(PIN_TRIGGER, LOW);
+}
+
 void esperarBotao() {
   while (digitalRead(PIN_BUTTON_ESC) == LOW) delay(10);
   while (digitalRead(PIN_BUTTON_ESC) == HIGH)  delay(10);
@@ -248,6 +254,8 @@ void setup() {
   pinMode(PIN_POTENCIOMETRO, INPUT);
   pinMode(PIN_BUTTON_ESC,    INPUT_PULLUP);
   pinMode(PIN_BUTTON_RESET,  INPUT_PULLUP);
+  pinMode(PIN_TRIGGER,       OUTPUT);
+  digitalWrite(PIN_TRIGGER, LOW);
 
   saidaParar();                            // pino 8 em LOW durante os menus
 
@@ -308,6 +316,7 @@ void loop() {
 
   // -- Reset button --
   if (digitalRead(PIN_BUTTON_RESET) == LOW) {
+    pulsarTrigger();
     saidaEscreverParado();
     delay(200); // debounce
     setup();
@@ -316,6 +325,9 @@ void loop() {
 
   // -- Disconnection detection --
   if (abs(leituraAtual - leituraInicial) >= 512) {
+    if (!sistemaTravado){
+      pulsarTrigger();
+    }
     sistemaTravado = true;
   }
 
