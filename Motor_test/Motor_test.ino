@@ -55,7 +55,8 @@ int  leituraInicial  = 0;
 bool sistemaTravado  = false;
 bool motorArmado     = false;
 bool sinalLiberado   = false;
-
+bool falhaAtiva = false;
+int adcInjetado = 0;
 // -- Serial header flag ----------------------------------------
 bool headerEnviado = false;
 
@@ -162,6 +163,25 @@ void ferramentaDShot(int acao) {
   tela("Pronto.", "", "Desligue e", "religue o ESC", "");
   delay(2500);
 }
+void lerSerial() {
+  if (!Serial.available()) return;
+  String cmd = Serial.readStringUntil('\n');
+  cmd.trim();
+  cmd.toUpperCase();
+  if (cmd == "FAULT OFF"){
+    falhaAtiva = false;
+    leituraInicial = analogRead(PIN_POTENCIOMETRO);
+  }
+  else if (cmd.startsWith("FAULT ")){
+    int valor = cmd.substring(6).toInt();
+    adcInjetado = constrain(valor, 0, 1023);
+    falhaAtiva = true;
+  }
+  else if (cmd == "UNLOCK") {
+    sistemaTravado = false;
+    leituraInicial = falhaAtiva ? adcInjetado : analogRead(PIN_POTENCIOMETRO);
+  }
+}
 
 void pulsarTrigger() {
   digitalWrite(PIN_TRIGGER, HIGH);
@@ -250,6 +270,7 @@ void imprimirSinal(int sinal) {
 // ==============================================================
 void setup() {
   Serial.begin(115200);
+  Serial.setTimeout(20);
 
   pinMode(PIN_POTENCIOMETRO, INPUT);
   pinMode(PIN_BUTTON_ESC,    INPUT_PULLUP);
@@ -305,6 +326,7 @@ void setup() {
   sistemaTravado = false;
   motorArmado    = false;
   sinalLiberado  = false;
+  falhaAtiva = false;
   headerEnviado  = false;
 
   delay(2000);
@@ -312,7 +334,15 @@ void setup() {
 
 // =============================================================
 void loop() {
-  int leituraAtual = analogRead(PIN_POTENCIOMETRO);
+  lerSerial();
+  int leituraAtual;
+
+  if (falhaAtiva == true) {
+    leituraAtual = adcInjetado;
+  }
+  else {
+    leituraAtual = analogRead(PIN_POTENCIOMETRO);
+  }
 
   // -- Reset button --
   if (digitalRead(PIN_BUTTON_RESET) == LOW) {
