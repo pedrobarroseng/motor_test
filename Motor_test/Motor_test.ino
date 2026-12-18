@@ -77,13 +77,14 @@ unsigned long autoDuracao = 0; // duracao da rampa ou do hold no alvo (ms)
 unsigned long autoHoldIni = 0; // tempo parado no inicio antes de subir (ms)
 unsigned long autoHoldFim = 0; // tempo parado no final antes de encerrar (ms)
 unsigned long ultimoPing = 0; // watchdog serial
-unsigned long ultimoPasso = 0; // controla rampa suave de 1% a cada 100 ms no AUTO_SET
+unsigned long ultimoPasso = 0; // controla rampa suave de 1% a cada 150 ms no AUTO_SET
 unsigned long ultimoLog = 0; // controla loop/CSV a 50 Hz (20 ms)
 unsigned long ultimoDisplay = 0; // atualiza Nokia 5110 a cada 250 ms
 bool stepDisparado = false; // pulsa pino 24 1x no instante do degrau
 int  patamarIdx = 0;         // indice atual na tabela de patamares (modo display)
 bool botaoPatAnterior = false;
-unsigned long ultimoCliquePat = 0; // debounce nao-bloqueante do botao 22 nos patamares
+unsigned long patTempoSegurando = 0; // diferencia toque curto (+10%) de segurar (volta suave p/ 0%)
+bool patZeroDisparado = false;
 
 // -- Serial header flag ----------------------------------------
 bool headerEnviado = false;
@@ -91,6 +92,8 @@ bool headerEnviado = false;
 // -- Prototypes (functions defined below) ------------------------
 void enviarCSV(int sinal, int adcRaw, int pct, const char* state);
 void imprimirHex4(Print& p, uint16_t v);
+void pulsarTrigger();
+void encerrarAuto(const char* estadoCSV);
 
 // -- Menu texts ---------------------------------------------------
 const char* const OPC_PROTOCOLO[] = { "PWM", "DShot150", "DShot300" };
@@ -99,9 +102,12 @@ const char* const OPC_DSHOT[]     = { "Controlar", "Bipe no ESC", "Ativar 3D", "
 const char* const OPC_DIRECAO[]   = { "Uni-dir", "Bi-dir" };
 const char* const OPC_MODO[]      = { "Manual (Pot)", "Patamares", "Degrau Auto", "Rampa Auto" };
 
-// Patamares fixos acionados pelo botao 22 (subida suave 1% a cada 100 ms)
-const int PATAMARES_UNI[] = { 0, 10, 20, 40, 60, 80, 100 };
-const int PATAMARES_BI[]  = { 0, 10, 20, 40, 60, 80, 100, 0, -10, -20, -40, -60, -80, -100 };
+// Patamares fixos de 10 em 10% acionados pelo botao 22 (subida/descida suave 1% a cada 150 ms)
+const int PATAMARES_UNI[] = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100 };
+const int N_PAT_UNI       = 11;
+const int PATAMARES_BI[]  = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100,
+                              0, -10, -20, -30, -40, -50, -60, -70, -80, -90, -100 };
+const int N_PAT_BI        = 22;
 
 // ==============================================================
 //  Menu generico (mesma logica do menu original):
@@ -219,11 +225,7 @@ void lerSerial() {
   }
   else if (cmd == "STOP"){
     pulsarTrigger();
-    modoAuto = AUTO_OFF;
-    autoPorSerial = false;
-    motorArmado = false;
-    sinalLiberado = false;
-    saidaEscreverParado();
+    encerrarAuto("AUTO_STOP");
   }
   else if (cmd.startsWith("SET PCT ")) {
     if (modoAuto != AUTO_SET) {
@@ -235,6 +237,7 @@ void lerSerial() {
     autoPorSerial = true;
     autoSinalDireto = false;
     ultimoPing = millis();
+    ultimoDisplay = 0;
   }
   else if (cmd.startsWith("STEP ")){
     // Formato: STEP <ini_pct> <alvo_pct> <hold_ini_ms> <hold_alvo_ms>
@@ -246,6 +249,7 @@ void lerSerial() {
       autoT0 = millis();
       stepDisparado = false;
       ultimoPing = millis();
+      ultimoDisplay = 0;
     }
   }
   else if (cmd.startsWith("RAMP ")){
@@ -257,6 +261,7 @@ void lerSerial() {
       autoSinalDireto = false;
       autoT0 = millis();
       ultimoPing = millis();
+      ultimoDisplay = 0;
     }
   }
 
@@ -385,23 +390,37 @@ void executarModoAuto(){
   }
   int pct = 0;
   if (modoAuto == AUTO_SET) {
-    // No modo Patamares pelo display (sem PC), cada clique no botao 22 avanca o alvo
+    // No modo Patamares pelo display (sem PC):
+    //   toque curto (< 700 ms) no botao 22 -> proximo patamar (+10%)
+    //   segurar (>= 700 ms)    no botao 22 -> alvo vai para 0% (desce suave sem tranco!)
     if (!autoPorSerial) {
       bool apertado = (digitalRead(PIN_BUTTON_ESC) == LOW);
-      if (apertado && !botaoPatAnterior && (agora - ultimoCliquePat >= 250)) {
-        ultimoCliquePat = agora;
-        if (escType == 0) {
-          patamarIdx = (patamarIdx + 1) % 7;
-          autoAlvo   = PATAMARES_UNI[patamarIdx];
-        } else {
-          patamarIdx = (patamarIdx + 1) % 14;
-          autoAlvo   = PATAMARES_BI[patamarIdx];
+      if (apertado && !botaoPatAnterior) {
+        patTempoSegurando = agora;
+        patZeroDisparado  = false;
+      }
+      if (apertado && !patZeroDisparado && (agora - patTempoSegurando >= 700)) {
+        patamarIdx       = 0;
+        autoAlvo         = 0;
+        patZeroDisparado = true;
+      }
+      if (!apertado && botaoPatAnterior) {
+        unsigned long dur = agora - patTempoSegurando;
+        if (!patZeroDisparado && dur >= 30 && dur < 700) {
+          if (escType == 0) {
+            patamarIdx = (patamarIdx + 1) % N_PAT_UNI;
+            autoAlvo   = PATAMARES_UNI[patamarIdx];
+          } else {
+            patamarIdx = (patamarIdx + 1) % N_PAT_BI;
+            autoAlvo   = PATAMARES_BI[patamarIdx];
+          }
         }
       }
       botaoPatAnterior = apertado;
     }
 
-    if (agora - ultimoPasso >= 100) {
+    // Rampa suave: 1% a cada 150 ms (1,5 s por passo de 10%; 15 s de 0 a 100%)
+    if (agora - ultimoPasso >= 150) {
       ultimoPasso = agora;
       if (autoPctAtual < autoAlvo)      autoPctAtual++;
       else if (autoPctAtual > autoAlvo) autoPctAtual--;
@@ -461,7 +480,7 @@ void executarModoAuto(){
     imprimirSinal(sinal);
     if (modoAuto == AUTO_SET && !autoPorSerial) {
       display.setCursor(0, 40);
-      display.print("Bot22: prox");
+      display.print("C:prox S:0%");
     }
     display.display();
   }
@@ -538,10 +557,11 @@ void setup() {
 
   // -- Inicia modo automatico escolhido no display (apos os 2 s de armar ESC) --
   unsigned long agoraSetup = millis();
-  ultimoLog        = agoraSetup;
-  ultimoDisplay    = 0;                    // forca desenhar a tela logo na 1a volta
-  botaoPatAnterior = (digitalRead(PIN_BUTTON_ESC) == LOW);
-  ultimoCliquePat  = agoraSetup;
+  ultimoLog         = agoraSetup;
+  ultimoDisplay     = 0;                    // forca desenhar a tela logo na 1a volta
+  botaoPatAnterior  = (digitalRead(PIN_BUTTON_ESC) == LOW);
+  patTempoSegurando = agoraSetup;
+  patZeroDisparado  = false;
 
   if (modoSel == 1) {                      // Patamares (botao 22 avanca)
     modoAuto     = AUTO_SET;
