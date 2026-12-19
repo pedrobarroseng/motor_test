@@ -105,14 +105,26 @@ Each 16-bit DShot frame is assembled as `[11-bit throttle (0–2047)][1-bit tele
 
 ### Menu Navigation & Guided PWM Calibration
 
-Navigation on the Nokia 5110 uses a single button (`D22`): **short press** cycles options; **long press (`≥ 1000 ms`, progress bar)** confirms.
+Navigation on the Nokia 5110 uses a single button (`D22`): **short press** cycles options; **long press (`≥ 1000 ms`, progress bar)** confirms. Each menu waits for the button to be released before starting, and pin `D8` is held `LOW` (`saidaParar()`) while navigating menus.
 
-1. **Protocol:** `PWM` | `DShot150` | `DShot300`
-2. **Action:**
-   - Under `PWM`: `Controlar` | `Calibrar`
-   - Under `DShot150` / `DShot300`: `Controlar` | `Bipe no ESC` | `Ativar 3D` | `Desativar 3D`
-3. **Direction (`Controlar`):** `Uni-dir` | `Bi-dir`
-4. **Control Mode:** `Manual (Pot)` | `Patamares` | `Degrau Auto` | `Rampa Auto`
+```mermaid
+flowchart TD
+    A["Splash screen (2 s)"] --> B["Protocolo: PWM / DShot150 / DShot300"]
+    B -->|PWM| P["PWM: Controlar / Calibrar"]
+    P -->|Calibrar| CAL["Guided PWM Calibration (0 V -> 2000 us -> 1000 us -> 0 V)"]
+    CAL --> B
+    P -->|Controlar| D["Direcao: Uni-dir / Bi-dir"]
+    B -->|DShot150 / DShot300| C["DShot: Controlar / Bipe / Ativar 3D / Desativar 3D"]
+    C -->|Controlar| D
+    C -->|"Bipe / Ativar 3D / Desativar 3D"| T["Run DShot tool (motor does not spin)"]
+    T --> B
+    D --> M["Modo: Manual (Pot) / Patamares / Degrau Auto / Rampa Auto"]
+    M --> E["Output starts with protocol stop command"]
+    E --> F["Control loop (Manual or Automated)"]
+```
+
+> [!IMPORTANT]
+> Commercial ESCs detect their input protocol at power-up. **After switching protocols, power-cycle the ESC battery.** Note also that some ESC firmwares (e.g., Bluejay) support only digital DShot300/600 and safely ignore analog PWM and DShot150.
 
 **Guided PWM Calibration (`Calibrar`):** keeps `D8` at `LOW` (`0 V`) while prompting the operator to remove the propeller and keep the ESC unpowered → starts `2000 µs` and prompts to power the ESC → waits for button confirmation → drops to `1000 µs` → stops signal (`0 V`) upon confirmation.
 
@@ -122,7 +134,31 @@ Navigation on the Nokia 5110 uses a single button (`D22`): **short press** cycle
 
 ### Layered Safety Architecture
 
-The bench separates **logical/firmware safety** (implemented in software) from **physical operator safety** (propeller removal, rigid motor mount, protective enclosure, eye protection). The firmware implements five logical safeguards:
+The bench separates **logical/firmware safety** (implemented in software) from **physical operator safety** (propeller removal, rigid motor mount, protective enclosure, eye protection). The state transitions and interlocks are summarized below:
+
+```mermaid
+flowchart TD
+    START["Session Start (stop signal)"] --> DIS["DISARMED (hold stop)"]
+    DIS -->|"ADC < 50 (zero throttle)"| CHK{"Bidirectional mode?"}
+    CHK -->|No| ARM["ARMED (potentiometer active)"]
+    CHK -->|Yes| NEUT["WAITING_NEUTRAL (hold 1500 us / 0)"]
+    NEUT -->|"abs(ADC - 512) < 30 (+-5.86%)"| ARM
+    ARM -->|"abs(dADC) >= 512"| LOCK["LOCKED (pulse D24, hold stop)"]
+    DIS -->|"abs(dADC) >= 512"| LOCK
+    NEUT -->|"abs(dADC) >= 512"| LOCK
+    LOCK -->|"Reset (D23) or serial UNLOCK"| DIS
+    ARM -->|"Serial SET PCT / STEP / RAMP"| AUTO["AUTO (millis() trajectory, 50 Hz log)"]
+    DIS -->|"Serial SET PCT / STEP / RAMP"| AUTO
+    NEUT -->|"Serial SET PCT / STEP / RAMP"| AUTO
+    AUTO -->|"Profile finished"| DONE["AUTO_DONE -> encerrarAuto()"]
+    AUTO -->|"Serial STOP"| STOP["AUTO_STOP (pulse D24) -> encerrarAuto()"]
+    AUTO -->|"No PING > 1500 ms"| WDG["SERIAL_TIMEOUT (pulse D24) -> encerrarAuto()"]
+    DONE --> DIS
+    STOP --> DIS
+    WDG --> DIS
+```
+
+The firmware implements five logical safeguards:
 
 1. **Mandatory Zero-Throttle Arming (`DISARMED`):** in manual mode, motor output is held at the protocol stop value until `ADC < 50` (~0% throttle), preventing spin-ups if powered on with a displaced potentiometer.
 2. **Bidirectional Neutral Lock (`WAITING_NEUTRAL`):** in bidirectional mode, the output is held at neutral (`1500 µs` PWM / `0` DShot) until the potentiometer passes within `±30` ADC counts of center (`512`), corresponding to **±5.86%** of the bipolar command scale (`±30 / 512`, or `±2.93%` of full potentiometer travel).
@@ -267,6 +303,10 @@ Across 6 batteries × $N=5$ repetitions (30 valid runs; 1 aborted zero-row DShot
 - **Inter-trial repeatability:** mean SD between **`0.0053%`** and **`0.0456%`** of full scale; duration dispersion `± 0.00 s`.
 - **Measured ISR CPU overhead:** effective logging rate drops from `40.1 Hz` (PWM) to `38.9 Hz` (DShot300, `-3.1%`) and `36.2 Hz` (DShot150, `-9.9%`).
 
+| Automated Ramp — PWM Uni ($N=5$, Mean ± 1 SD) | Automated Step — DShot300 Uni ($N=5$, Mean ± 1 SD) |
+| :---: | :---: |
+| ![Automated Ramp PWM Uni](data/samples/automated_ramps_steps/stats_ramp_PWM_UNI_2026-12-18_15-08-33.png) | ![Automated Step DShot300 Uni](data/samples/automated_ramps_steps/stats_step_DShot300_UNI_2026-12-18_15-20-06.png) |
+
 ### 3. Safety & Fault-Injection Validation ([RESULTADOS_ENSAIOS_AUTO_E_SEGURANCA.md](RESULTADOS_ENSAIOS_AUTO_E_SEGURANCA.md))
 - **Software fault injection (`FAULT_INJ`, $N=20$/scenario, 140 trials):** `100%` detection on abrupt jumps (`+823` and `-800`, CSV latency `122.5 ± 34.2 ms`), `0%` false positives under alternating noise up to `±250`, `100%` lock at `±300` (`Δ = 600 ≥ 512`), and empirical confirmation of `0%` detection on slow drift (`+100/step`).
 - **Serial watchdog (`SERIAL_TIMEOUT`):** `10/10 (100%)` in **`1516.2 ± 2.9 ms`** (min `1508`, max `1518 ms`).
@@ -277,6 +317,10 @@ Tested with a **DJI 2312 960 KV (CW)** motor, **DJI 9450** CW propeller on a rig
 - **B-Cube Mark4 / Bluejay (`DShot300 Uni`):** continuous start-up deadband at **`2%`** (`DShot 83`, `3/3`); repeatable static curve `10–60%` ($N=3$, $R^2=0.9969$, `1303 ± 5` to `6254 ± 38 RPM`, `0.09` to `4.55 A`); commutation **desync detected at `70%`** (`6405 RPM`, current jumping to `8.34 A`).
 - **Blue Robotics BESC500 (`PWM Bi` CW):** bidirectional deadband measured unloaded on a DJI 2212 920 KV (`3/3`): starts at **`+5%` (`1525 µs`)** / **`-3%` (`1485 µs`)** with `10–15 µs` stop hysteresis; under DJI 9450 load ($N=1$), accelerated smoothly without desync up to **`80%` (`1900 µs` = 100% forward): `9046 RPM`, `19.63 A` (~290 W)** before motor winding thermal limit at `90%` saturation.
 - **Unified aerodynamic load law:** stable points from both ESCs collapse onto $I \approx 0.02486 \cdot (\text{RPM}/1000)^3$ (**$R^2 = 0.9886$**), clearly isolating the Bluejay `70%` desync anomaly.
+
+![Static Characterization Comparison: RPM and DC Current vs. Command](data/samples/static_characterization/caracterizacao_estatica_comparativa.png)
+
+![Aerodynamic Load Curve and Bluejay Desync Detection](data/samples/static_characterization/caracterizacao_corrente_vs_rpm.png)
 
 ---
 

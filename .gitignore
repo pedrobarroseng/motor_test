@@ -11,3 +11,7 @@ data/raw/
 
 # Sistema
 .DS_Store
+
+# Graphify & Antigravity
+graphify-out/
+.agents/
