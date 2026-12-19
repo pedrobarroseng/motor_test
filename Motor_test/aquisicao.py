@@ -3,7 +3,7 @@ import serial
 import csv
 from datetime import datetime
 
-PORTA = "/dev/ttyUSB0"  # Porta serial do Arduino (no Windows: "COM3", "COM4"...)
+PORTA = "/dev/ttyACM0"  # Porta serial do Arduino (no Windows: "COM3", "COM4"...)
 BAUD = 115200  # Taxa de transmissão
 
 PASTA = "data/raw"

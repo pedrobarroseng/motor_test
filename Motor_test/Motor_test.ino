@@ -41,7 +41,7 @@ const int PIN_POTENCIOMETRO = A0;
 const int PIN_ESC           = 8;    // usado dentro de saida_esc.cpp (OC4C)
 const int PIN_BUTTON_ESC    = 22;
 const int PIN_BUTTON_RESET  = 23;
-
+const int PIN_TRIGGER = 24;
 // -- Display: CLK, DIN, DC, CE, RST -----------------------------
 Adafruit_PCD8544 display = Adafruit_PCD8544(13, 12, 11, 10, 9);
 
@@ -55,6 +55,36 @@ int  leituraInicial  = 0;
 bool sistemaTravado  = false;
 bool motorArmado     = false;
 bool sinalLiberado   = false;
+bool falhaAtiva = false;
+int adcInjetado = 0;
+enum ModoAuto : uint8_t {
+  AUTO_OFF = 0,
+  AUTO_SET,
+  AUTO_STEP,
+  AUTO_RAMP  
+};
+
+// -- Modo automatização ----------------------------------------
+ModoAuto modoAuto = AUTO_OFF;
+bool autoPorSerial = false; // true = veio da serial (liga watchdog de 1,5 s)
+int autoSinal = 0; // sinal direto (us ou DShot) quando usa SET PWM/DSHOT
+bool autoSinalDireto = false;  // true = usa autoSinal fixo; false = calcula de autoPctAtual
+int autoPctAtual =0; // % atual enviado ao ESC (sobe suave ate autoAlvo)
+int autoIni = 0; // % inicial (STEP / RAMP)
+int autoAlvo = 0; // % alvo (SET / STEP / RAMP)
+unsigned long autoT0 = 0; // millis() de inicio do STEP / RAMP
+unsigned long autoDuracao = 0; // duracao da rampa ou do hold no alvo (ms)
+unsigned long autoHoldIni = 0; // tempo parado no inicio antes de subir (ms)
+unsigned long autoHoldFim = 0; // tempo parado no final antes de encerrar (ms)
+unsigned long ultimoPing = 0; // watchdog serial
+unsigned long ultimoPasso = 0; // controla rampa suave de 1% a cada 150 ms no AUTO_SET
+unsigned long ultimoLog = 0; // controla loop/CSV a 50 Hz (20 ms)
+unsigned long ultimoDisplay = 0; // atualiza Nokia 5110 a cada 250 ms
+bool stepDisparado = false; // pulsa pino 24 1x no instante do degrau
+int  patamarIdx = 0;         // indice atual na tabela de patamares (modo display)
+bool botaoPatAnterior = false;
+unsigned long patTempoSegurando = 0; // diferencia toque curto (+10%) de segurar (volta suave p/ 0%)
+bool patZeroDisparado = false;
 
 // -- Serial header flag ----------------------------------------
 bool headerEnviado = false;
@@ -62,11 +92,22 @@ bool headerEnviado = false;
 // -- Prototypes (functions defined below) ------------------------
 void enviarCSV(int sinal, int adcRaw, int pct, const char* state);
 void imprimirHex4(Print& p, uint16_t v);
+void pulsarTrigger();
+void encerrarAuto(const char* estadoCSV);
 
 // -- Menu texts ---------------------------------------------------
 const char* const OPC_PROTOCOLO[] = { "PWM", "DShot150", "DShot300" };
+const char* const OPC_PWM[]       = { "Controlar", "Calibrar" };
 const char* const OPC_DSHOT[]     = { "Controlar", "Bipe no ESC", "Ativar 3D", "Desativar 3D" };
 const char* const OPC_DIRECAO[]   = { "Uni-dir", "Bi-dir" };
+const char* const OPC_MODO[]      = { "Manual (Pot)", "Patamares", "Degrau Auto", "Rampa Auto" };
+
+// Patamares fixos de 10 em 10% acionados pelo botao 22 (subida/descida suave 1% a cada 150 ms)
+const int PATAMARES_UNI[] = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100 };
+const int N_PAT_UNI       = 11;
+const int PATAMARES_BI[]  = { 0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100,
+                              0, -10, -20, -30, -40, -50, -60, -70, -80, -90, -100 };
+const int N_PAT_BI        = 22;
 
 // ==============================================================
 //  Menu generico (mesma logica do menu original):
@@ -161,6 +202,106 @@ void ferramentaDShot(int acao) {
   tela("Pronto.", "", "Desligue e", "religue o ESC", "");
   delay(2500);
 }
+void lerSerial() {
+  if (!Serial.available()) return;
+  String cmd = Serial.readStringUntil('\n');
+  cmd.trim();
+  cmd.toUpperCase();
+  if (cmd == "FAULT OFF"){
+    falhaAtiva = false;
+    leituraInicial = analogRead(PIN_POTENCIOMETRO);
+  }
+  else if (cmd.startsWith("FAULT ")){
+    int valor = cmd.substring(6).toInt();
+    adcInjetado = constrain(valor, 0, 1023);
+    falhaAtiva = true;
+  }
+  else if (cmd == "UNLOCK") {
+    sistemaTravado = false;
+    leituraInicial = falhaAtiva ? adcInjetado : analogRead(PIN_POTENCIOMETRO);
+  }
+  else if (cmd == "PING"){
+    ultimoPing = millis();
+  }
+  else if (cmd == "STOP"){
+    pulsarTrigger();
+    encerrarAuto("AUTO_STOP");
+  }
+  else if (cmd.startsWith("SET PCT ")) {
+    if (modoAuto != AUTO_SET) {
+      autoPctAtual = 0;
+      ultimoPasso = millis();
+    }
+    autoAlvo = constrain(cmd.substring(8).toInt(), -100, 100);
+    modoAuto = AUTO_SET;
+    autoPorSerial = true;
+    autoSinalDireto = false;
+    ultimoPing = millis();
+    ultimoDisplay = 0;
+  }
+  else if (cmd.startsWith("STEP ")){
+    // Formato: STEP <ini_pct> <alvo_pct> <hold_ini_ms> <hold_alvo_ms>
+    // Ex.: STEP 0 100 3000 3000 (3 s em 0%, pula p/ 100% por 3 s, para)
+    if (sscanf(cmd.c_str() + 5, "%d %d %lu %lu", &autoIni, &autoAlvo, &autoHoldIni, &autoDuracao) == 4) {
+      modoAuto = AUTO_STEP;
+      autoPorSerial = true;
+      autoSinalDireto = false;
+      autoT0 = millis();
+      stepDisparado = false;
+      ultimoPing = millis();
+      ultimoDisplay = 0;
+    }
+  }
+  else if (cmd.startsWith("RAMP ")){
+    // Formato: RAMP <ini_pct> <fim_pct> <duracao_ms> <hold_ini_ms> <hold_fim_ms>
+    // Ex.: RAMP 0 100 10000 1000 1000 (1 s em 0%, sobe em 10 s, 1 s em 100%, para)
+    if (sscanf(cmd.c_str() + 5, "%d %d %lu %lu %lu", &autoIni, &autoAlvo, &autoDuracao, &autoHoldIni, &autoHoldFim) == 5) {
+      modoAuto = AUTO_RAMP;
+      autoPorSerial = true;
+      autoSinalDireto = false;
+      autoT0 = millis();
+      ultimoPing = millis();
+      ultimoDisplay = 0;
+    }
+  }
+
+}
+
+void pulsarTrigger() {
+  digitalWrite(PIN_TRIGGER, HIGH);
+  delayMicroseconds(50);
+  digitalWrite(PIN_TRIGGER, LOW);
+}
+
+void esperarBotao() {
+  while (digitalRead(PIN_BUTTON_ESC) == LOW) delay(10);
+  while (digitalRead(PIN_BUTTON_ESC) == HIGH)  delay(10);
+  delay(50);
+  while (digitalRead(PIN_BUTTON_ESC) == LOW) delay(10);
+}
+
+void calibrarPWM() {
+  // Etapa 1: garante pino 8 em LOW antes de começar
+  saidaParar();
+  tela("SEM HELICE!", "Desligue o ESC", "", "Aperte o botao", "para iniciar");
+  esperarBotao();
+
+  // Etapa 2: liga o Timer4 em PWM e já coloca em 2000 us (máximo)
+  saidaIniciar(PROT_PWM, false);
+  saidaEscreverPWM(2000);
+  tela("PWM: 2000 us", "Ligue o ESC", "Aguarde bipes", "", "Aperte p/ min");
+  esperarBotao();
+
+  // Etapa 3: cai para 1000 us (mínimo)
+  saidaEscreverPWM(1000);
+  tela("PWM: 1000 us", "Aguarde bipes", "", "Aperte p/ sair", "");
+  esperarBotao();
+
+  // Etapa 4: desliga o sinal antes de voltar ao menu
+  saidaParar();
+  tela("Calibracao OK", "", "Desligue e", "religue o ESC", "");
+  delay(2500);
+}
 
 // ==============================================================
 //  Valor do sinal a partir do potenciometro
@@ -196,6 +337,28 @@ int calcularSinal(int adc) {
   return 48 + map(-d, 30, 512, 0, 999);
 }
 
+int sinalDePct(int pct){
+  if (!protocoloEhDShot(protocolo)) {
+    if (escType == 0){
+      pct = constrain(pct, 0, 100);
+      return map(pct, 0, 100, 1000, 1900);
+    }
+    pct = constrain(pct, -100, 100);
+    return map(pct, -100, 100, 1000, 2000);
+  }
+  if (escType == 0) {
+    pct = constrain(pct, 0, 100);
+    if (pct == 0 ) return 0;
+    else return 48 + map(pct, 0, 100, 0, 1799);
+  }
+  
+  pct = constrain(pct, -100, 100);
+  if (pct == 0) return 0;
+  else if (pct > 0) return 1048 + map(pct, 0, 100, 0, 999);
+  else return 48 + map(-pct, 0, 100, 0, 999);
+  
+}
+
 void escreverSinal(int sinal) {
   if (protocoloEhDShot(protocolo)) saidaEscreverDShot(sinal);
   else                             saidaEscreverPWM(sinal);
@@ -209,14 +372,130 @@ void imprimirSinal(int sinal) {
     display.print("PWM: "); display.print(sinal); display.print("us");
   }
 }
+void encerrarAuto(const char* estadoCSV){
+  saidaEscreverParado();
+  modoAuto = AUTO_OFF;
+  autoPorSerial = false;
+  motorArmado = false;
+  sinalLiberado = false;
+  enviarCSV(valorParada(), -1, 0, estadoCSV); 
+}
+void executarModoAuto(){
+  unsigned long agora = millis();
+  if (autoPorSerial == true && agora - ultimoPing > 1500) {
+    pulsarTrigger();
+    encerrarAuto("SERIAL_TIMEOUT");
+    tela("!! ERRO !!", "Perda serial", "Motor parado", "", "");
+    return;
+  }
+  int pct = 0;
+  if (modoAuto == AUTO_SET) {
+    // No modo Patamares pelo display (sem PC):
+    //   toque curto (< 700 ms) no botao 22 -> proximo patamar (+10%)
+    //   segurar (>= 700 ms)    no botao 22 -> alvo vai para 0% (desce suave sem tranco!)
+    if (!autoPorSerial) {
+      bool apertado = (digitalRead(PIN_BUTTON_ESC) == LOW);
+      if (apertado && !botaoPatAnterior) {
+        patTempoSegurando = agora;
+        patZeroDisparado  = false;
+      }
+      if (apertado && !patZeroDisparado && (agora - patTempoSegurando >= 700)) {
+        patamarIdx       = 0;
+        autoAlvo         = 0;
+        patZeroDisparado = true;
+      }
+      if (!apertado && botaoPatAnterior) {
+        unsigned long dur = agora - patTempoSegurando;
+        if (!patZeroDisparado && dur >= 30 && dur < 700) {
+          if (escType == 0) {
+            patamarIdx = (patamarIdx + 1) % N_PAT_UNI;
+            autoAlvo   = PATAMARES_UNI[patamarIdx];
+          } else {
+            patamarIdx = (patamarIdx + 1) % N_PAT_BI;
+            autoAlvo   = PATAMARES_BI[patamarIdx];
+          }
+        }
+      }
+      botaoPatAnterior = apertado;
+    }
+
+    // Rampa suave: 1% a cada 150 ms (1,5 s por passo de 10%; 15 s de 0 a 100%)
+    if (agora - ultimoPasso >= 150) {
+      ultimoPasso = agora;
+      if (autoPctAtual < autoAlvo)      autoPctAtual++;
+      else if (autoPctAtual > autoAlvo) autoPctAtual--;
+    }
+    pct = autoPctAtual;
+  }
+  else if (modoAuto == AUTO_STEP) {
+    unsigned long dt = agora - autoT0;
+    if (dt < autoHoldIni) pct = autoIni;
+    else if (dt < autoHoldIni + autoDuracao) {
+      if (!stepDisparado) {
+        pulsarTrigger();
+        stepDisparado = true;
+      }
+      pct = autoAlvo;
+    }
+    else {
+      pulsarTrigger();
+      encerrarAuto("AUTO_DONE");
+      return;
+    }
+  }
+  else if (modoAuto == AUTO_RAMP) {
+    unsigned long dt = agora - autoT0;
+    if (dt < autoHoldIni) {
+      pct = autoIni;
+    } else if (dt < autoHoldIni + autoDuracao) {
+      long num = (long)(autoAlvo - autoIni) * (long)(dt - autoHoldIni);
+      pct = autoIni + (int)(num / (long)autoDuracao);
+    } else if (dt < autoHoldIni + autoDuracao + autoHoldFim) {
+      pct = autoAlvo;
+    } else {
+      encerrarAuto("AUTO_DONE");
+      return;
+    }
+  }
+
+  int sinal = sinalDePct(pct);
+  escreverSinal(sinal);
+
+  if (agora - ultimoLog >= 20) {
+    ultimoLog = agora;
+    enviarCSV(sinal, -1, pct, "AUTO");
+  }
+
+  if (agora - ultimoDisplay >= 250) {
+    ultimoDisplay = agora;
+    display.clearDisplay();
+    display.setCursor(0, 0);
+    display.print(protocoloNome(protocolo));
+    display.print(escType == 0 ? " Uni AUTO" : " Bi AUTO");
+    display.setCursor(0, 10);
+    display.print("Alvo:  "); display.print(autoAlvo); display.println("%");
+    display.setCursor(0, 20);
+    display.print("Atual: "); display.print(pct); display.println("%");
+    display.setCursor(0, 30);
+    imprimirSinal(sinal);
+    if (modoAuto == AUTO_SET && !autoPorSerial) {
+      display.setCursor(0, 40);
+      display.print("C:prox S:0%");
+    }
+    display.display();
+  }
+}
 
 // ==============================================================
 void setup() {
   Serial.begin(115200);
+  Serial.setTimeout(20);
 
   pinMode(PIN_POTENCIOMETRO, INPUT);
   pinMode(PIN_BUTTON_ESC,    INPUT_PULLUP);
   pinMode(PIN_BUTTON_RESET,  INPUT_PULLUP);
+  pinMode(PIN_TRIGGER,       OUTPUT);
+  digitalWrite(PIN_TRIGGER, LOW);
 
   saidaParar();                            // pino 8 em LOW durante os menus
 
@@ -243,11 +522,21 @@ void setup() {
         continue;
       }
     }
+    else {
+      int acao = menuEscolher("PWM:", OPC_PWM, 2, 0);
+      if (acao != 0) {                     // ferramenta -> volta ao menu
+        calibrarPWM();
+        continue;  
+     }
+    }
     break;
   }
 
   // -- ESC Type selection menu (uni / bi) --
   escType = menuEscolher("Escolha o ESC:", OPC_DIRECAO, 2, escType);
+
+  // -- Operation mode menu (Manual / Patamares / Degrau / Rampa) --
+  int modoSel = menuEscolher("Modo:", OPC_MODO, 4, 0);
 
   // -- ESC arming signal --
   saidaIniciar(protocolo, escType == 1);   // ja manda a parada do protocolo
@@ -259,32 +548,84 @@ void setup() {
   sistemaTravado = false;
   motorArmado    = false;
   sinalLiberado  = false;
+  falhaAtiva = false;
+  modoAuto = AUTO_OFF;
+  autoPorSerial = false;
   headerEnviado  = false;
 
   delay(2000);
+
+  // -- Inicia modo automatico escolhido no display (apos os 2 s de armar ESC) --
+  unsigned long agoraSetup = millis();
+  ultimoLog         = agoraSetup;
+  ultimoDisplay     = 0;                    // forca desenhar a tela logo na 1a volta
+  botaoPatAnterior  = (digitalRead(PIN_BUTTON_ESC) == LOW);
+  patTempoSegurando = agoraSetup;
+  patZeroDisparado  = false;
+
+  if (modoSel == 1) {                      // Patamares (botao 22 avanca)
+    modoAuto     = AUTO_SET;
+    patamarIdx   = 0;
+    autoPctAtual = 0;
+    autoAlvo     = 0;
+    ultimoPasso  = agoraSetup;
+  } else if (modoSel == 2) {               // Degrau Auto: 3 s em 0% -> 3 s em 100%
+    modoAuto      = AUTO_STEP;
+    autoIni       = 0;
+    autoAlvo      = 100;
+    autoHoldIni   = 3000;
+    autoDuracao   = 3000;
+    autoT0        = agoraSetup;
+    stepDisparado = false;
+  } else if (modoSel == 3) {               // Rampa Auto: 1 s em 0% -> 10 s ate 100% -> 1 s em 100%
+    modoAuto    = AUTO_RAMP;
+    autoIni     = 0;
+    autoAlvo    = 100;
+    autoHoldIni = 1000;
+    autoDuracao = 10000;
+    autoHoldFim = 1000;
+    autoT0      = agoraSetup;
+  }
 }
 
 // =============================================================
 void loop() {
-  int leituraAtual = analogRead(PIN_POTENCIOMETRO);
+  lerSerial();
+  int leituraAtual;
+
+  if (falhaAtiva == true) {
+    leituraAtual = adcInjetado;
+  }
+  else {
+    leituraAtual = analogRead(PIN_POTENCIOMETRO);
+  }
 
   // -- Reset button --
   if (digitalRead(PIN_BUTTON_RESET) == LOW) {
+    pulsarTrigger();
     saidaEscreverParado();
     delay(200); // debounce
     setup();
     return;
   }
 
-  // -- Disconnection detection --
-  if (abs(leituraAtual - leituraInicial) >= 512) {
-    sistemaTravado = true;
-  }
-
   // == CSV header (sent once per session, after menu) ========
   if (!headerEnviado) {
     Serial.println("timestamp_ms,pwm_us,adc_raw,throttle_pct,esc_type,system_state,protocol,dshot_value,dshot_frame");
     headerEnviado = true;
+  }
+
+  if (modoAuto != AUTO_OFF) {
+    executarModoAuto();
+    return;
+  }
+  
+  // -- Disconnection detection --
+  if (abs(leituraAtual - leituraInicial) >= 512) {
+    if (!sistemaTravado){
+      pulsarTrigger();
+    }
+    sistemaTravado = true;
   }
 
   // == LOCKED state ==========================================
