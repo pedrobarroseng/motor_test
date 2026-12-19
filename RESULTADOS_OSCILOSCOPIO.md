@@ -140,3 +140,23 @@ Medição do intervalo `ΔT` entre a borda de subida do trigger no **CH2 (pino 2
   - `MAP031.BMP`: Reset DShot300 #9 `ΔT = 780,0 µs`
   - `MAP032.BMP`: Reset DShot300 #10 `ΔT = 80,00 µs`
   - `MAP033.BMP`: Reset DShot300 #11 `ΔT = 420,0 µs`
+
+---
+
+## 7. Validação Elétrica COM ESC Real Conectado e Alimentado (Dia 18 — Etapa 4A)
+
+Para responder diretamente à crítica sobre o **sinal efetivamente recebido pelo ESC sob operação**, foram realizadas capturas no pino de entrada de sinal dos **dois ESCs reais** alimentados pela bateria **Turnigy Multistar 5200 mAh 4S 10C LiPo**, acionando o motor **DJI 2312 960 KV (sem hélice)** (CH1 10×, acoplamento DC, Trigger em CH1 `↗ 2,48 V`; arquivos em `DSO/DIA 18/MAP001..008.BMP`, cópias no Drive em `Imagens_Osciloscopio/Com_ESC_Conectado_Dia18/`).
+
+| Arquivo (`DIA 18`) | ESC Conectado / Protocolo | Comando | Base de Tempo | Medições no Osciloscópio | Integridade / Destaque |
+|---|---|---|---|---|---|
+| **`MAP001.BMP`** | Blue Robotics BESC500 (`PWM Bi`) | `0%` (neutro) | `500 µs/div` | `+Largura = 1,50 ms` · `Topo = 4,88 V` · `Base = -160 mV` | Pulso neutro exato (`1500 µs`), onda limpa, sem distorção. |
+| **`MAP002.BMP`** | Blue Robotics BESC500 (`PWM Bi`) | `+50%` (CW girando) | `500 µs/div` | `+Largura = 1,75 ms` · `Topo = 4,88 V` · `Base = -160 mV` | **Recomendada p/ artigo:** onda quadrada íntegra com motor girando. |
+| **`MAP003.BMP`** | Blue Robotics BESC500 (`PWM Bi`) | `-50%` (CCW girando) | `500 µs/div` | `+Largura = 1,25 ms` · `Topo = 4,88 V` · `Base = -160 mV` | Simetria perfeita em torno de `1,50 ms` com motor girando reverso. |
+| **`MAP004.BMP`** | B-Cube Mark4 / Bluejay (`DShot300 Uni`) | `~50%` (girando) | `5,00 µs/div` | `Freq = 301,88 kHz` · `Período = 3,31 µs` · `Topo = 5,76 V` · `Base = -1,44 V` | **Recomendada p/ artigo:** 16/16 bits decodificados = **`0x77AA`** (DShot `957`, CRC `0xA` OK!). |
+| `MAP005.BMP` | B-Cube Mark4 / Bluejay (`DShot300 Uni`) | `~50%` (girando) | `5,00 µs/div` | Mesmo quadro da `MAP004` (medidas `--`) | Redundante com `MAP004`. |
+| **`MAP006.BMP`** | B-Cube Mark4 / Bluejay (`DShot300 Uni`) | `~50%` (girando) | `10,0 µs/div` | `Freq = 301,93 kHz` · `Período = 3,31 µs` · `Topo = 5,76 V` · `Base = -1,68 V` | Quadro completo em `10 µs/div` (`MAP007.BMP` é duplicata). |
+| **`MAP008.BMP`** | B-Cube Mark4 / Bluejay (`DShot300 Uni`) | `0%` (parada) | `10,0 µs/div` | `+Largura = 1,25 µs` · `Freq = 301,84 kHz` · `Período = 3,31 µs` · `Topo = 5,68 V` | **Recomendada p/ artigo:** quadro `0x0000` (16 bits `0`) confirma **`T0H = 1,25 µs`** exato com ESC conectado! |
+
+### Achado de integridade de sinal com ESC conectado
+- **Frequência e temporização preservadas:** tanto em PWM (`1,25 / 1,50 / 1,75 ms`) quanto em DShot300 (`301,84–301,93 kHz`, bit `3,31 µs`, `T0H = 1,25 µs`, quadro `0x77AA` com CRC `0xA` íntegro), a conexão do ESC alimentado e o chaveamento do motor não introduziram atraso, queda de nível lógico nem erros de quadro.
+- **Ringing transitório em 300 kHz:** nas capturas de DShot300 com o ESC 4-in-1 conectado via jumper longo + garra jacaré da ponta de prova, observaram-se picos estreitos de *overshoot/undershoot* nas bordas (`5,68–5,76 V` / `-1,44` a `-1,68 V`), sem comprometer os patamares lógicos (~`4,8 V` / `0 V`) nem a decodificação pelo firmware Bluejay. Como melhoria de engenharia para revisões futuras da placa, recomenda-se adicionar um resistor série de amortecimento (`100–220 Ω`) próximo ao pino 8 e minimizar o laço de retorno de GND.

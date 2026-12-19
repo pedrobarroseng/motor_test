@@ -22,7 +22,10 @@ def load(path_or_name):
     df = pd.read_csv(path)
     if 'protocol' not in df.columns:
         df['protocol'] = 'PWM'
-    df = df[df['system_state'].isin(['ARMED', 'AUTO'])].copy()
+    if (df['system_state'] == 'AUTO').any():
+        df = df[df['system_state'] == 'AUTO'].copy()
+    else:
+        df = df[df['system_state'] == 'ARMED'].copy()
     if df.empty:
         raise ValueError(f"No ARMED/AUTO rows found in {path}")
     df['timestamp_ms'] = df['timestamp_ms'] - df['timestamp_ms'].iloc[0]

@@ -1,357 +1,298 @@
-# Motor Test — ESC Controller with Nokia 5110 Display
+# Motor Test — Open-Source Multi-Protocol ESC Actuation & Characterization Bench
 
-An Arduino-based Electronic Speed Controller (ESC) testing platform designed to drive and monitor brushless motors through a potentiometer interface, with real-time telemetry displayed on a Nokia 5110 LCD. The system supports both unidirectional and bidirectional ESC configurations and implements a layered safety architecture to prevent motor damage and unintended behavior.
+An affordable, open-source embedded test bench based on the **Arduino Mega 2560 (ATmega2560)** for actuating, calibrating, and characterizing brushless Electronic Speed Controllers (ESCs) under **PWM (50 Hz)**, **DShot150**, and **DShot300** protocols in both **unidirectional** and **bidirectional** modes.
+
+The platform combines hardware-timer signal generation (`Timer4`/`Timer3`), a Nokia 5110 LCD operator interface, a layered firmware safety architecture (including software fault injection and a serial watchdog), automated software trajectories (`SET PCT`, `STEP`, `RAMP`, and standalone `Patamares`), and a Python acquisition/analysis pipeline (`115200 baud` CSV telemetry).
 
 ---
 
 ## Table of Contents
 
-- [Overview](#overview)
+- [Key Features](#key-features)
 - [Hardware Requirements](#hardware-requirements)
 - [Pin Mapping](#pin-mapping)
-- [Dependencies and Libraries](#dependencies-and-libraries)
+- [Dependencies](#dependencies)
 - [System Architecture](#system-architecture)
-  - [Safety Layer](#safety-layer)
-  - [Menu and ESC Selection](#menu-and-esc-selection)
-  - [Motor Arming Sequence](#motor-arming-sequence)
-  - [Control Loop](#control-loop)
+  - [Hardware Signal Generation (`saida_esc`)](#hardware-signal-generation-saida_esc)
+  - [Menu Navigation & Guided PWM Calibration](#menu-navigation--guided-pwm-calibration)
+  - [Layered Safety Architecture](#layered-safety-architecture)
+  - [Control Loops & Effective Rates](#control-loops--effective-rates)
 - [Signal Mapping](#signal-mapping)
-- [Display States](#display-states)
-- [Serial Output](#serial-output)
-- [Data Acquisition](#data-acquisition)
+- [Serial Protocol (Telemetry & Commands)](#serial-protocol-telemetry--commands)
+- [Python Pipeline & Usage](#python-pipeline--usage)
+- [Repository Structure](#repository-structure)
+- [Experimental Validation Summary](#experimental-validation-summary)
+- [Physical Safety Guidelines](#physical-safety-guidelines)
 - [Known Limitations](#known-limitations)
 
 ---
 
-## Overview
+## Key Features
 
-This firmware implements a bench-test environment for brushless motor ESCs. Rather than relying on a standard RC transmitter, the system uses an analog potentiometer as a manual throttle source, translating its position into PWM microsecond signals recognized by standard ESC protocols.
-
-The project is structured around two core operational modes:
-
-| Mode | Description | PWM Range |
-|---|---|---|
-| **Unidirectional** | Full-range throttle from minimum to maximum | 1000 – 1900 µs |
-| **Bidirectional** | Symmetric control around a neutral center point | 1000 – 2000 µs |
+- **Multi-protocol hardware output on a single pin (`D8` / `OC4C`):** supports **PWM 50 Hz**, **DShot150**, and **DShot300** (unidirectional and bidirectional / 3D mode) directly via ATmega2560 `Timer4` and `Timer3` registers — no `Servo.h` dependency.
+- **Guided ESC PWM calibration & DShot tools:** step-by-step `0 V → 2000 µs → 1000 µs → 0 V` PWM range calibration and DShot special commands (`Beep`, `3D On`, `3D Off`).
+- **Automated & repeatable test profiles:** firmware-timed `RAMP`, `STEP`, and smooth `SET PCT` (`1% / 150 ms`) trajectories via serial (`ensaios.py`) as well as standalone display-driven `Patamares` (`10%` steps), eliminating human potentiometer tremor.
+- **Layered safety & fault-injection verification:** mandatory zero-throttle arming (`DISARMED`), bidirectional neutral lock (`WAITING_NEUTRAL`), abrupt ADC jump lock (`LOCKED`), `1500 ms` serial heartbeat watchdog (`SERIAL_TIMEOUT`), safe disarm on automated exit, and serial `FAULT` / `UNLOCK` hooks for reproducible safety testing.
+- **Oscilloscope trigger output (`D24`):** emits a `50 µs` HIGH pulse on Reset, `LOCKED`, `STEP` transitions, `STOP`, and `SERIAL_TIMEOUT` for direct two-channel hardware latency measurement.
+- **Python automation & statistical analysis:** interactive test runner (`ensaios.py`), continuous logger (`aquisicao.py`), and multi-trial Mean ± 1 SD repeatability plotting (`analise.py`).
 
 ---
 
 ## Hardware Requirements
 
+### Core Bench (~USD 40)
+
 | Component | Description |
 |---|---|
-| Arduino Mega 2560 (or compatible) | Main microcontroller |
-| Nokia 5110 LCD (PCD8544) | 84×48 pixel monochrome display |
-| ESC (Electronic Speed Controller) | Unidirectional or bidirectional type |
-| Brushless DC Motor | Compatible with the chosen ESC |
-| 10 kΩ Potentiometer | Analog throttle control input |
-| 2× Momentary Push Buttons | ESC type selection and system reset |
+| Arduino Mega 2560 (ATmega2560, 16 MHz) | Main microcontroller (`Timer4`/`Timer3`, extended I/O) |
+| Nokia 5110 LCD (PCD8544, 84×48) | Local operator status, menus, and live telemetry |
+| 10 kΩ Linear Potentiometer | Analog throttle input for manual mode |
+| 2× Momentary Push Buttons | Menu/step control (`D22`) and reset (`D23`) |
+| 10×15 cm Double-Sided Perfboard | Point-to-point soldered assembly (solid-core UTP Cat6 wiring) |
+| Custom 3D-Printed PLA Enclosure | Electrical insulation & operator protection (CAD files in `CAD/`) |
 
-> **Note:** The pin assignments used in this project (especially pins 22 and 23 for buttons) are specific to boards with extended digital I/O, such as the Arduino Mega. Adaptation is required for boards like the Arduino Uno.
+> **Note on external equipment:** The core bench (~USD 40) excludes the ESC under test, brushless motor, LiPo battery, and external laboratory instrumentation used for experimental validation (oscilloscope, optical tachometer, DC clamp meter). Pin assignments (`D8` = `OC4C`, `D22–D24`) are specific to the Arduino Mega 2560.
 
 ---
 
 ## Pin Mapping
 
-| Pin | Role | Mode |
-|---|---|---|
-| `A0` | Potentiometer (throttle) | `INPUT` (analog) |
-| `8` | ESC signal (PWM output) | `OUTPUT` via `Servo` library |
-| `9` | Nokia 5110 — RST | `OUTPUT` |
-| `10` | Nokia 5110 — CE (chip enable) | `OUTPUT` |
-| `11` | Nokia 5110 — DC (data/command) | `OUTPUT` |
-| `12` | Nokia 5110 — DIN (data in) | `OUTPUT` |
-| `13` | Nokia 5110 — CLK (clock) | `OUTPUT` |
-| `22` | ESC type selection button | `INPUT_PULLUP` |
-| `23` | System reset button | `INPUT_PULLUP` |
+| Pin | MCU Function | Role | Mode |
+|---|---|---|---|
+| `A0` | `ADC0` | Potentiometer (manual throttle) | `INPUT` (10-bit ADC) |
+| `8` | `OC4C` (`PH5`) | ESC signal output (PWM / DShot150 / DShot300) | `OUTPUT` (Timer4 hardware) |
+| `9` | Digital | Nokia 5110 — `RST` | `OUTPUT` |
+| `10` | Digital | Nokia 5110 — `CE` | `OUTPUT` |
+| `11` | Digital | Nokia 5110 — `DC` | `OUTPUT` |
+| `12` | Digital | Nokia 5110 — `DIN` | `OUTPUT` |
+| `13` | Digital | Nokia 5110 — `CLK` | `OUTPUT` |
+| `22` | Digital | Menu selection / standalone `Patamares` button | `INPUT_PULLUP` |
+| `23` | Digital | System reset button (pulses `D24`, stops signal, re-enters menu) | `INPUT_PULLUP` |
+| `24` | Digital | Hardware trigger output (`PIN_TRIGGER`) for oscilloscope Ch2 | `OUTPUT` (`LOW` idle, `50 µs` HIGH pulse) |
 
 ---
 
-## Dependencies and Libraries
+## Dependencies
 
-### 1. `SPI.h` *(Arduino Built-in)*
-The **Serial Peripheral Interface** library provides communication between the Arduino and SPI-compatible peripherals. In this project, it serves as the underlying transport layer for the Nokia 5110 display driver, handling the synchronous clock and data lines (CLK and DIN).
+### Arduino Firmware (`Motor_test/`)
+- `SPI.h` *(Arduino built-in)*
+- `Adafruit_GFX.h` *(Arduino Library Manager: `Adafruit GFX Library`)*
+- `Adafruit_PCD8544.h` *(Arduino Library Manager: `Adafruit PCD8544 Nokia 5110 LCD library`)*
+- `saida_esc.h` / `saida_esc.cpp` *(included locally in `Motor_test/`; replaces `Servo.h`)*
 
-### 2. `Adafruit_GFX.h` *(Adafruit Industries)*
-A hardware-agnostic **graphics abstraction library** that provides a common API for drawing primitives — text, rectangles, lines, and filled shapes — across a wide range of display hardware. It decouples the drawing logic from the specific display driver, enabling portability. This project uses it to render text, the progress bar, and layout separators on the Nokia 5110 screen.
-
-> Install via Arduino Library Manager: `Adafruit GFX Library`
-
-### 3. `Adafruit_PCD8544.h` *(Adafruit Industries)*
-The hardware-specific driver for the **Philips PCD8544 display controller**, which powers the Nokia 5110 LCD module. It implements the low-level SPI command protocol for the PCD8544, including contrast control, display initialization, and memory-mapped pixel buffering. The `display.display()` call flushes the internal buffer to the physical screen.
-
-> Install via Arduino Library Manager: `Adafruit PCD8544 Nokia 5110 LCD library`
-
-### 4. `Servo.h` *(Arduino Built-in)*
-The **Servo library** generates PWM signals in the range of 1000 to 2000 microseconds — the standard pulse-width protocol used by RC ESCs and servos. The `motor.writeMicroseconds()` method provides precise pulse-width control, which is more suitable for ESC calibration than the angular `motor.write()` method.
+### Python Pipeline
+```bash
+pip install pyserial pandas numpy matplotlib --break-system-packages
+```
 
 ---
 
 ## System Architecture
 
-### Safety Layer
+### Hardware Signal Generation (`saida_esc`)
 
-The firmware implements three distinct safety mechanisms:
+All ESC waveform generation is encapsulated in [`Motor_test/saida_esc.h`](Motor_test/saida_esc.h) and [`Motor_test/saida_esc.cpp`](Motor_test/saida_esc.cpp). The Arduino `Servo` library was removed because it only supports 50 Hz PWM and cannot generate sub-microsecond DShot edges. Instead, **Timer4** (16-bit, Fast PWM Mode 14, `TOP = ICR4`, double-buffered `OCR4C` on `D8`) generates every edge directly in hardware:
 
-**1. Potentiometer Disconnection Detection**
+| Protocol | Timer4 Prescaler | Tick | Bit / Frame Period | High Times | Refresh Rate | ISR CPU Load |
+|---|---|---|---|---|---|---|
+| **PWM** | `8` | `0.5 µs` | `40000 ticks` (`20.00 ms`) | `1000–2000 µs` (`OCR4C`) | `50.00 Hz` | `0%` (pure hardware) |
+| **DShot150** | `1` | `62.5 ns` | `107 ticks` (`6.69 µs`, `149.53 kHz`) | `T0H = 2.50 µs` (`40`), `T1H = 5.00 µs` (`80`) | `1 kHz` (Timer3 ISR) | `~12%` (`~112–119 µs/ms`) |
+| **DShot300** | `1` | `62.5 ns` | `53 ticks` (`3.31 µs`, `301.89 kHz`) | `T0H = 1.25 µs` (`20`), `T1H = 2.50 µs` (`40`) | `1 kHz` (Timer3 ISR) | `~6%` (`~55–59 µs/ms`) |
 
-At the end of each `loop()` iteration, the current ADC reading (`leituraAtual`) is stored as `leituraInicial`. On the next iteration, if the absolute difference between these two readings exceeds 512 (half the ADC range of 0–1023), the system enters a locked state (`sistemaTravado = true`), cutting the motor signal and displaying an error message. This detects sudden, physically implausible jumps in the potentiometer value — characteristic of a disconnected or broken analog input.
-
-```
-|leituraAtual - leituraInicial| ≥ 512  →  LOCK
-```
-
-**2. Motor Arming Requirement**
-
-The motor will not respond to the potentiometer until `motorArmado` is set to `true`. This flag is only set when the potentiometer ADC reading falls below `50` (approximately 0% throttle), ensuring the operator physically zeros the throttle before gaining control. This prevents a motor from starting at an arbitrary throttle value upon boot.
-
-**3. Bidirectional Neutral Lock**
-
-For bidirectional ESCs, an additional flag (`sinalLiberado`) requires the operator to center the potentiometer near the neutral position (ADC reading within ±30 of 512) before free control is granted. Until this condition is met, the firmware forces a 1500 µs signal regardless of the actual potentiometer reading. This prevents abrupt direction reversals on ESCs that require a neutral-pass initialization.
+Each 16-bit DShot frame is assembled as `[11-bit throttle (0–2047)][1-bit telemetry][4-bit XOR CRC]`, where `CRC = (v ^ (v >> 4) ^ (v >> 8)) & 0x0F`. Between frames, `OC4C` is disconnected so pin `D8` remains `LOW`. Special DShot commands (`1–47`, e.g., Beep, 3D On/Off, Save) are sent as repeated frames at 1 kHz via `saidaComandoDShot()`.
 
 ---
 
-### Menu and ESC Selection
+### Menu Navigation & Guided PWM Calibration
 
-The `setup()` function enters a blocking `while` loop that implements a two-action button interface using a single button (`PIN_BUTTON_ESC`), distinguished by press duration:
+Navigation on the Nokia 5110 uses a single button (`D22`): **short press** cycles options; **long press (`≥ 1000 ms`, progress bar)** confirms.
 
-| Interaction | Duration | Action |
-|---|---|---|
-| Short press | < 800 ms | Toggle ESC type (uni/bi-directional) |
-| Long press | ≥ 1000 ms | Confirm selection and exit menu |
+1. **Protocol:** `PWM` | `DShot150` | `DShot300`
+2. **Action:**
+   - Under `PWM`: `Controlar` | `Calibrar`
+   - Under `DShot150` / `DShot300`: `Controlar` | `Bipe no ESC` | `Ativar 3D` | `Desativar 3D`
+3. **Direction (`Controlar`):** `Uni-dir` | `Bi-dir`
+4. **Control Mode:** `Manual (Pot)` | `Patamares` | `Degrau Auto` | `Rampa Auto`
 
-The confirmation progress is visualized on the display as a fill-bar that grows from left to right over the 1000 ms hold window, computed using Arduino's `map()` and `constrain()` functions:
+**Guided PWM Calibration (`Calibrar`):** keeps `D8` at `LOW` (`0 V`) while prompting the operator to remove the propeller and keep the ESC unpowered → starts `2000 µs` and prompts to power the ESC → waits for button confirmation → drops to `1000 µs` → stops signal (`0 V`) upon confirmation.
 
-```cpp
-int progresso = map(millis() - tempoSegurando, 0, 1000, 0, 84);
-progresso = constrain(progresso, 0, 84);
-```
-
-The number `84` corresponds to the horizontal pixel width of the Nokia 5110 display. A debounce delay of 20 ms is applied at the end of each menu cycle.
+**Standalone `Patamares` mode (no PC required):** steps through fixed `10%` increments (`0..100%` Uni; `0..100, 0..-100%` Bi) using smooth `1% / 150 ms` ramping. A short press (`< 700 ms`) on `D22` advances to the next step; holding `D22` (`≥ 700 ms`) smoothly ramps back down to `0%`.
 
 ---
 
-### Motor Arming Sequence
+### Layered Safety Architecture
 
-After menu confirmation, the firmware performs the ESC initialization handshake:
+The bench separates **logical/firmware safety** (implemented in software) from **physical operator safety** (propeller removal, rigid motor mount, protective enclosure, eye protection). The firmware implements five logical safeguards:
 
-- **Unidirectional:** sends a 1000 µs signal (minimum throttle).
-- **Bidirectional:** sends a 1500 µs signal (neutral/center).
-
-This step is required by most commercial ESCs, which expect to receive the minimum (or neutral) signal on startup before accepting throttle commands.
+1. **Mandatory Zero-Throttle Arming (`DISARMED`):** in manual mode, motor output is held at the protocol stop value until `ADC < 50` (~0% throttle), preventing spin-ups if powered on with a displaced potentiometer.
+2. **Bidirectional Neutral Lock (`WAITING_NEUTRAL`):** in bidirectional mode, the output is held at neutral (`1500 µs` PWM / `0` DShot) until the potentiometer passes within `±30` ADC counts of center (`512`), corresponding to **±5.86%** of the bipolar command scale (`±30 / 512`, or `±2.93%` of full potentiometer travel).
+3. **Abrupt ADC Jump / Disconnection Lock (`LOCKED`):** compares consecutive ADC readings in manual mode:
+   ```
+   |ADC_t - ADC_{t-1}| >= 512  =>  LOCKED
+   ```
+   Upon triggering, it pulses `PIN_TRIGGER` (`D24`), forces the protocol-appropriate stop signal (`1000 µs` PWM Uni, `1500 µs` PWM Bi, `0` DShot), displays an error screen, and requires a physical reset (or `UNLOCK` during controlled serial fault-injection tests).
+4. **Serial Heartbeat Watchdog (`SERIAL_TIMEOUT`):** when controlled via serial (`autoPorSerial = true`), the host must transmit `PING` periodically (every `400 ms` in `ensaios.py`). If more than **`1500 ms`** elapse without a valid command/heartbeat, the firmware pulses `D24`, immediately cuts output to stop, reports `SERIAL_TIMEOUT`, and halts.
+5. **Safe Exit from Automated Mode (`encerrarAuto()`):** when any automated sequence ends (`AUTO_DONE`, `AUTO_STOP`, `SERIAL_TIMEOUT`), both `motorArmado` and `sinalLiberado` are cleared to `false`, preventing the motor from jumping to whatever position the physical potentiometer was left in.
 
 ---
 
-### Control Loop
+### Control Loops & Effective Rates
 
-The main `loop()` follows this execution order on each iteration:
-
-```
-1. Read potentiometer (ADC 0–1023)
-2. Check reset button → call setup() if pressed
-3. Check disconnection delta → lock if exceeded
-4. Send CSV header once (first iteration only)
-5. If locked:
-   - Hold motor at minimum signal
-   - Display error screen
-   - Report LOCKED state via serial
-6. If not locked:
-   a. Check arming condition (ADC < 50)
-   b. If armed:
-      - Map ADC to PWM microseconds
-      - Map ADC to percentage
-      - Apply neutral lock (bidirectional only)
-      - Update display
-      - Write PWM to ESC
-      - Send CSV telemetry line via serial
-   c. If not armed:
-      - Hold minimum/neutral signal
-      - Display arming instruction
-      - Report DISARMED state via serial
-7. Store current ADC as reference for next iteration
-8. Delay 10 ms
-```
+- **Manual mode (`Manual (Pot)`):** refreshes the Nokia 5110 (software SPI) every iteration, yielding a measured loop period of **`~80 ms` (`~12.5 Hz`)**.
+- **Automated mode (`AUTO_SET`, `AUTO_STEP`, `AUTO_RAMP`):** decouples display updates to every `250 ms` and targets `50 Hz` (`20 ms`) CSV logging. Because the DShot `Timer3` ISR blocks the CPU during each 16-bit frame, the measured effective logging rates are:
+  - **PWM:** `40.1–40.2 Hz`
+  - **DShot300:** `38.9–39.2 Hz` (`-3.1%` vs. PWM)
+  - **DShot150:** `36.2–36.5 Hz` (`-9.9%` vs. PWM)
 
 ---
 
 ## Signal Mapping
 
-The `map()` function performs a linear interpolation from the ADC domain to the PWM and percentage domains.
+| Mode | Command Scale | PWM Output (`50 Hz`) | DShot Output (`1 kHz`) | Stop / Neutral |
+|---|---|---|---|---|
+| **Unidirectional** | `0% .. 100%` *(90% command-range cap)* | `1000 .. 1900 µs` (`9 µs / %`) | `0` (stop), `48 .. 1847` | `1000 µs` / `0` |
+| **Bidirectional** | `-100% .. 0% .. +100%` | `1000 .. 1500 .. 2000 µs` (`5 µs / %`) | `0` (stop), `48..1047` (−), `1048..2047` (+) | `1500 µs` / `0` |
 
-### The PWM RC Protocol
-
-Both modes follow the **standard hobby PWM RC protocol**, which originated in the 1970s with radio-controlled systems and has since been widely adopted by the ESC industry for drones, aircraft, and robotics. In this protocol, the ESC does not interpret positive or negative voltages — it measures only the **duration of each pulse** in microseconds and maps that duration to a motor command according to its internal firmware:
-
-```
-1000 µs ←————————————— 1500 µs ————————————→ 2000 µs
-   |                       |                       |
-minimum                  center                 maximum
-```
-
-The physical meaning of each point depends entirely on the ESC type. The same electrical pulse of 1000 µs means "stopped" on a unidirectional ESC and "maximum reverse" on a bidirectional one — the signal is identical; only the ESC's internal firmware interpretation differs.
-
-It is worth noting that more modern ESC protocols such as DSHOT, Oneshot, and Multishot use different signal formats and ranges. This bench targets specifically the standard PWM RC protocol, which remains the most widely supported across commercial ESC models.
+> **Clarification on the unidirectional cap:** `1900 µs` (PWM) and `1847` (DShot) represent **90% of the nominal ESC command range** (`1000–2000 µs` / `48–2047`), not necessarily 90% of rated mechanical/electrical power (which is nonlinear with propeller load).
 
 ---
 
-### Unidirectional ESC
+## Serial Protocol (Telemetry & Commands)
 
-| Variable | Input Range | Output Range | Resolution |
-|---|---|---|---|
-| `sinalFinal` (PWM) | 0 – 1023 | 1000 – 1900 µs | ~0.88 µs per ADC step |
-| `porcentagem` | 0 – 1023 | 0 – 100 % | ~0.098% per ADC step |
+Baud rate: **`115200 baud`**, newline-terminated (`\n`), case-insensitive inbound commands.
 
-The usable PWM range is **900 µs** (1000 to 1900 µs). The maximum is intentionally capped at 1900 µs rather than 2000 µs as a safety margin for bench testing — this means the ESC never receives the absolute maximum pulse, operating at approximately 95% of its full rated range. The practical effect of this cap is greater control resolution: each 1% of potentiometer travel corresponds to ~9 µs of PWM variation, giving the operator finer granularity over the motor speed.
+### Outbound CSV Telemetry (9 columns)
 
----
-
-### Bidirectional ESC
-
-| Variable | Input Range | Output Range | Resolution |
-|---|---|---|---|
-| `sinalFinal` (PWM) | 0 – 1023 | 1000 – 2000 µs | ~0.98 µs per ADC step |
-| `porcentagem` | 0 – 1023 | -100 – 100 % | ~0.195% per ADC step |
-
-The full 1000–2000 µs range is used to preserve the **symmetric range around the 1500 µs neutral point**:
-
-```
-1000 µs → -100% (maximum reverse)   distance from neutral: 500 µs
-1500 µs →    0% (neutral / stopped) distance from neutral:   0 µs
-2000 µs → +100% (maximum forward)   distance from neutral: 500 µs
-```
-
-The ESC internally computes the deviation from neutral (`pulse - 1500 µs`) to determine direction and magnitude. Both directions are therefore symmetric in power delivery.
-
-A throttle reading of -100% producing a PWM of 1000 µs may appear counterintuitive — a lower number representing higher reverse power. This is not a design flaw but a direct consequence of the RC PWM protocol convention. This behavior is deliberately preserved in the telemetry display to maintain full traceability between raw PWM values and physical ESC behavior.
-
-Compared to the unidirectional mode, each side of the bidirectional range spans only 500 µs, meaning each 1% of potentiometer travel corresponds to ~5 µs of PWM variation — making the control more sensitive per unit of potentiometer movement.
-
----
-
-## Display States
-
-The Nokia 5110 renders five distinct screens throughout the program lifecycle:
-
-| State | Trigger | Content |
-|---|---|---|
-| **Splash Screen** | Boot | `"MOTOR TEST"` and `"ESC Bench"`, shown for 2 seconds |
-| **ESC Selection Menu** | `setup()` while-loop | Mode selector with progress bar |
-| **Arming Prompt** | Motor not yet armed | Instructions to zero the potentiometer |
-| **Neutral Lock Warning** | Bidirectional, center not reached | Current percentage, separator line, and target PWM |
-| **Telemetry Screen** | Normal operation | ESC type, throttle %, separator, PWM value, separator, raw ADC |
-
----
-
-## Serial Output
-
-During normal operation, the firmware transmits data at **115200 baud** in CSV format. A header line is sent once per session immediately after the menu selection, followed by one data line per loop iteration (~10 ms interval).
-
-### CSV Format
-
-```
-timestamp_ms,pwm_us,adc_raw,throttle_pct,esc_type,system_state
+```csv
+timestamp_ms,pwm_us,adc_raw,throttle_pct,esc_type,system_state,protocol,dshot_value,dshot_frame
 ```
 
 | Field | Description | Example |
 |---|---|---|
-| `timestamp_ms` | Time since boot in milliseconds (`millis()`) | `8040` |
-| `pwm_us` | PWM signal sent to the ESC in microseconds | `1450` |
-| `adc_raw` | Raw ADC reading from the potentiometer (0–1023) | `461` |
-| `throttle_pct` | Mapped throttle percentage (0–100 or -100–100) | `45` |
-| `esc_type` | Selected ESC mode | `UNI` or `BI` |
-| `system_state` | Current system state | `ARMED`, `DISARMED`, `WAITING_NEUTRAL`, `LOCKED` |
+| `timestamp_ms` | Arduino `millis()` timestamp | `12450` |
+| `pwm_us` | Pulse width in µs (PWM only; empty in DShot) | `1500` |
+| `adc_raw` | Raw 10-bit ADC (`0–1023` manual; `-1` automated) | `512` |
+| `throttle_pct` | Command percentage (`0..100` Uni; `-100..100` Bi) | `50` |
+| `esc_type` | `UNI` or `BI` | `UNI` |
+| `system_state` | `DISARMED`, `WAITING_NEUTRAL`, `ARMED`, `LOCKED`, `AUTO`, `AUTO_DONE`, `AUTO_STOP`, `SERIAL_TIMEOUT` | `AUTO` |
+| `protocol` | `PWM`, `DShot150`, or `DShot300` | `DShot300` |
+| `dshot_value` | 11-bit DShot command (`0` or `48–2047`; empty in PWM) | `957` |
+| `dshot_frame` | 16-bit DShot frame in hex including telemetry + CRC | `0x77AA` |
 
-### Example Output
+### Inbound Serial Commands
 
-```
-timestamp_ms,pwm_us,adc_raw,throttle_pct,esc_type,system_state
-8040,1000,0,0,UNI,ARMED
-8109,1450,461,45,UNI,ARMED
-8178,1523,535,52,UNI,ARMED
+| Command | Description |
+|---|---|
+| `PING` | Resets the `1500 ms` serial watchdog timer during automated control |
+| `STOP` | Immediate stop: pulses `D24`, sets stop signal, disarms, emits `AUTO_STOP` |
+| `SET PCT <p>` | Enters smooth `AUTO_SET` toward target `<p>` (`1% / 150 ms` ramp rate) |
+| `STEP <ini> <alvo> <hold_ini_ms> <hold_alvo_ms>` | Automated step profile; pulses `D24` at step and end edges, emits `AUTO_DONE` |
+| `RAMP <ini> <fim> <dur_ms> <hold_ini_ms> <hold_fim_ms>` | Automated linear ramp profile; emits `AUTO_DONE` on completion |
+| `FAULT <0..1023>` | Software fault injection: replaces `analogRead(A0)` before the safety layer |
+| `FAULT OFF` | Restores physical potentiometer reading and updates reference |
+| `UNLOCK` | Clears `LOCKED` state during automated fault-injection batteries |
+
+---
+
+## Python Pipeline & Usage
+
+1. **Flash** [`Motor_test/Motor_test.ino`](Motor_test/Motor_test.ino) (with `saida_esc.h` and `saida_esc.cpp` in the same folder) via Arduino IDE, then close the Serial Monitor.
+2. **Run the automated test panel (`ensaios.py`):**
+   ```bash
+   python3 Motor_test/ensaios.py
+   ```
+   Select `Protocol → Controlar → Direction → Manual (Pot)` on the Nokia 5110 display. `ensaios.py` auto-detects `/dev/ttyACM*` or `/dev/ttyUSB*`, maintains the `PING` heartbeat, sends `STOP` on `Ctrl+C`, and provides 5 modes:
+   - **Option 1 — Smooth `%` control (`SET PCT`):** interactive steps for RPM/Current characterization and 1%-step deadband search.
+   - **Option 2 — Automated `RAMP` battery:** runs $N$ identical repetitions and saves one CSV per trial in `data/raw/`.
+   - **Option 3 — Automated `STEP` battery:** runs $N$ identical repetitions and saves one CSV per trial in `data/raw/`.
+   - **Option 4 — Fault-injection battery (`FAULT_INJ`):** runs 7 controlled scenarios (abrupt jumps, slow drift, alternating noise `±50` to `±300`) × $N$ trials and exports CSV + Markdown tables.
+   - **Option 5 — Serial watchdog test (`SERIAL_TIMEOUT`):** measures detection rate and response latency over $N$ heartbeat cuts.
+3. **Run manual acquisition (optional):**
+   ```bash
+   python3 Motor_test/aquisicao.py
+   ```
+4. **Analyze and generate plots (`analise.py`):**
+   ```bash
+   python3 Motor_test/analise.py
+   ```
+   - **Mode 1:** Individual session plot with $R^2$, duration, sample count, and effective sampling rate.
+   - **Mode 2:** Time-aligned comparison of two CSV sessions.
+   - **Mode 3:** Multi-trial statistical overlay (**Mean ± 1 SD** shaded band across all $N$ repetitions).
+
+---
+
+## Repository Structure
+
+```text
+motor_test/
+├── Motor_test/
+│   ├── Motor_test.ino             # Main Arduino Mega 2560 firmware
+│   ├── saida_esc.h                # Hardware signal-generation API (PWM / DShot)
+│   ├── saida_esc.cpp              # Timer4 / Timer3 register implementation
+│   ├── ensaios.py                 # Automated test runner (SET PCT, RAMP, STEP, FAULT_INJ, Watchdog)
+│   ├── aquisicao.py               # Simple continuous CSV logger for manual sessions
+│   └── analise.py                 # Statistical analysis and plotting (Modes 1–3)
+├── CAD/
+│   ├── Part Studio 1 - Part 1.step
+│   └── Part Studio 1 - Part 2.step
+├── data/
+│   ├── raw/                       # Local raw session CSVs & plots (gitignored)
+│   └── samples/                   # Curated datasets and plots for publication
+├── RESULTADOS_OSCILOSCOPIO.md                  # Oscilloscope validation (unloaded + loaded) & latency
+├── RESULTADOS_ENSAIOS_AUTO_E_SEGURANCA.md      # Fault injection, watchdog, N=5 trajectories & physical safety
+├── RESULTADOS_CARACTERIZACAO_ESTATICA.md       # Static RPM/current load tests on 2 real ESCs
+├── Datasheet_BCube_Mark4_4in1_ESC_e_Bateria_Multistar.md
+└── README.md
 ```
 
 ---
 
-## Data Acquisition
+## Experimental Validation Summary
 
-This project includes a Python-based data acquisition and analysis pipeline for collecting and visualizing ESC test data.
+All validation campaigns were executed on the physical Arduino Mega 2560 prototype and are fully documented in the linked reports:
 
-### Requirements
+### 1. Electrical Validation & Reset Latency ([RESULTADOS_OSCILOSCOPIO.md](RESULTADOS_OSCILOSCOPIO.md))
+Measured with a **Minipa MVB DSO 100 MHz** oscilloscope (10× probes, DC coupling), both unloaded and connected to two powered real ESCs (**B-Cube Mark4 / Bluejay** and **Blue Robotics Basic ESC 500 — Standard**):
 
-```
-pyserial
-matplotlib
-pandas
-```
+| Metric | PWM (`50 Hz`) | DShot150 (`1 kHz`) | DShot300 (`1 kHz`) |
+|---|---|---|---|
+| **Measured Frequency / Bit Rate** | `50.00 Hz` (`0.00%` error) | `149.52 kHz` (`-0.32%`) | `301.84–301.93 kHz` (`+0.61–0.64%`) |
+| **Pulse / Bit Timing** | `1.00 / 1.50 / 1.90 ms` (`±0.00 ms`) | `6.69 µs` (`T0H=2.50`, `T1H=5.00 µs`) | `3.31 µs` (`T0H=1.25`, `T1H=2.50 µs`) |
+| **Frame Integrity (16/16 bits + CRC)** | Calib. `0V→2.00ms→1.00ms→0V` | `0x77AA` (DShot `957`, CRC `A` OK) | `0x7766` (unloaded) & `0x77AA` / `0x0000` (with ESC) |
+| **Reset Stop Latency (`CH2→CH1`)** | `11.92 ± 5.16 ms` ($N=10$) | **`0.524 ± 0.256 ms`** ($N=10$, **22.7× faster**) | **`0.498 ± 0.316 ms`** ($N=11$, **23.9× faster**) |
 
-Install with:
+### 2. Automated Trajectory Repeatability ([RESULTADOS_ENSAIOS_AUTO_E_SEGURANCA.md](RESULTADOS_ENSAIOS_AUTO_E_SEGURANCA.md))
+Across 6 batteries × $N=5$ repetitions (30 valid runs; 1 aborted zero-row DShot150 timeout trial excluded by *a priori* criterion and re-run):
+- **Linearity:** $R^2 = 1.000000$ across all protocols and profiles.
+- **Inter-trial repeatability:** mean SD between **`0.0053%`** and **`0.0456%`** of full scale; duration dispersion `± 0.00 s`.
+- **Measured ISR CPU overhead:** effective logging rate drops from `40.1 Hz` (PWM) to `38.9 Hz` (DShot300, `-3.1%`) and `36.2 Hz` (DShot150, `-9.9%`).
 
-```bash
-pip install pyserial matplotlib pandas --break-system-packages
-```
+### 3. Safety & Fault-Injection Validation ([RESULTADOS_ENSAIOS_AUTO_E_SEGURANCA.md](RESULTADOS_ENSAIOS_AUTO_E_SEGURANCA.md))
+- **Software fault injection (`FAULT_INJ`, $N=20$/scenario, 140 trials):** `100%` detection on abrupt jumps (`+823` and `-800`, CSV latency `122.5 ± 34.2 ms`), `0%` false positives under alternating noise up to `±250`, `100%` lock at `±300` (`Δ = 600 ≥ 512`), and empirical confirmation of `0%` detection on slow drift (`+100/step`).
+- **Serial watchdog (`SERIAL_TIMEOUT`):** `10/10 (100%)` in **`1516.2 ± 2.9 ms`** (min `1508`, max `1518 ms`).
+- **Physical safety & ESC power-cycle checks:** startup off-zero blocked `12/12`; abrupt human potentiometer twist `0/10` false positives; bidirectional neutral lock `15/15` (release at `~±6%`, matching `±5.86%`); incompatible protocol rejection on Bluejay `2/2`; ESC power-cycle with zero command (`3/3` B-Cube + `3/3` BESC500) and active command (`3/3` blocked at `30%` on B-Cube/Bluejay; `6/6` blocked at `±30%` on Blue Robotics BESC500).
 
-### Project Structure
+### 4. Static Propulsion Characterization with Real Load ([RESULTADOS_CARACTERIZACAO_ESTATICA.md](RESULTADOS_CARACTERIZACAO_ESTATICA.md))
+Tested with a **DJI 2312 960 KV (CW)** motor, **DJI 9450** CW propeller on a rigid 3D-printed mount, **Turnigy Multistar 5200 mAh 4S 10C LiPo**, **testo 470** optical tachometer, and **Minipa ET-3177** DC clamp meter:
+- **B-Cube Mark4 / Bluejay (`DShot300 Uni`):** continuous start-up deadband at **`2%`** (`DShot 83`, `3/3`); repeatable static curve `10–60%` ($N=3$, $R^2=0.9969$, `1303 ± 5` to `6254 ± 38 RPM`, `0.09` to `4.55 A`); commutation **desync detected at `70%`** (`6405 RPM`, current jumping to `8.34 A`).
+- **Blue Robotics BESC500 (`PWM Bi` CW):** bidirectional deadband measured unloaded on a DJI 2212 920 KV (`3/3`): starts at **`+5%` (`1525 µs`)** / **`-3%` (`1485 µs`)** with `10–15 µs` stop hysteresis; under DJI 9450 load ($N=1$), accelerated smoothly without desync up to **`80%` (`1900 µs` = 100% forward): `9046 RPM`, `19.63 A` (~290 W)** before motor winding thermal limit at `90%` saturation.
+- **Unified aerodynamic load law:** stable points from both ESCs collapse onto $I \approx 0.02486 \cdot (\text{RPM}/1000)^3$ (**$R^2 = 0.9886$**), clearly isolating the Bluejay `70%` desync anomaly.
 
-```
-motor_test/
-├── Motor_test/
-│   ├── Motor_test.ino       # Arduino firmware
-│   ├── aquisicao.py         # Serial data acquisition script
-│   └── analise.py           # Data analysis and plot generation
-├── data/
-│   ├── raw/                 # Auto-generated CSV files (gitignored)
-│   └── samples/             # Curated representative CSVs and PNGs for publication
-└── .gitignore
-```
+---
 
-### Standardized Test Protocols
+## Physical Safety Guidelines
 
-To ensure reproducible and comparable results across different ESC models, the following test protocols are recommended:
-
-| Test | Description | Applicable Modes |
-|---|---|---|
-| **Manual Ramp** | Gradually rotate the potentiometer from 0% to 100% (or -100% to +100%) over ~5–10 seconds | UNI, BI |
-| **Step (Positive)** | Hold at neutral for ~3 seconds, then abruptly rotate to maximum forward throttle | UNI, BI |
-| **Step (Negative)** | Hold at neutral for ~3 seconds, then abruptly rotate to maximum reverse throttle | BI only |
-
-### Usage
-
-**Step 1 — Flash the firmware** using the Arduino IDE, then close the Serial Monitor.
-
-**Step 2 — Run acquisition:**
-```bash
-python3 Motor_test/aquisicao.py
-```
-The script connects to `/dev/ttyUSB0` at 115200 baud, saves data to `data/raw/teste_YYYY-MM-DD_HH-MM-SS.csv`, and prints each line to the terminal. Press `Ctrl+C` to stop and close the serial port cleanly.
-
-**Step 3 — Run analysis:**
-```bash
-python3 Motor_test/analise.py
-```
-
-The analysis script supports two modes:
-
-**Mode 1 — Individual plot:** Enter the CSV filename and a label (e.g. `UNI` or `BI`). The script generates a three-panel plot (PWM, throttle %, and ADC raw vs. time) with the label in each subplot title, and saves it as a PNG alongside the CSV.
-
-**Mode 2 — Comparison plot:** Enter two CSV filenames and their respective labels. The script aligns both datasets to start at t=0, clips them to the same duration, and overlays them in a three-panel comparative plot. The output PNG is saved as `comparacao_<file1>_vs_<file2>.png`.
-
-> **Note:** Only `ARMED` state data is plotted in both modes. `DISARMED`, `WAITING_NEUTRAL`, and `LOCKED` rows are automatically filtered out before plotting.
-
-**Step 4 — Curate results:**
-Copy the most representative CSVs and PNGs from `data/raw/` to `data/samples/` for use in publications and repository sharing.
+- **Remove the propeller** for all protocol verification, PWM calibration, bidirectional/reverse tests, automated `STEP`/`RAMP` profiles, power-cycle tests, and fault-injection runs.
+- **Self-tightening CW shafts (e.g., DJI 2312 CW):** never apply reverse (CCW) rotation with a propeller mounted.
+- **Loaded tests:** bolt the motor to a rigid stand, stay clear of the propeller plane, use eye protection, and monitor motor temperature and current closely when testing 3S-recommended motor/propeller sets on 4S LiPo.
 
 ---
 
 ## Known Limitations
 
-- **`setup()` called from `loop()`:** Invoking `setup()` manually from within `loop()` upon a reset button press is non-standard Arduino practice. While functional, it does not perform a true hardware reset and may leave certain hardware states (e.g., the `Servo` timer) in an inconsistent condition. A hardware reset via the `RESET` pin or a watchdog timer would be a more robust alternative.
-
-- **`sistemaTravado` is irreversible:** Once the disconnection lock is triggered, there is no in-firmware path to clear it without a physical reset. This is intentional as a safety measure but should be documented for the operator.
-
-- **No EEPROM persistence:** The ESC type selected in the menu is not stored in non-volatile memory. Every power cycle requires the operator to re-select the mode.
-
-- **Single serial port dependency:** The Python acquisition script and the Arduino IDE Serial Monitor cannot access the port simultaneously. The Serial Monitor must be closed before running `aquisicao.py`.
-
-- **Open-loop architecture:** The bench operates in open loop — it generates and records PWM command signals but has no feedback from the motor or ESC. It characterizes the command behavior of the system, not the mechanical response. Sensor integration (e.g. current sensor, RPM sensor) would be required for closed-loop characterization.
-
-- **Bidirectional neutral dead zone:** The neutral lock mechanism requires the potentiometer ADC reading to be within ±30 of 512 before control is released. This creates a small dead zone around the center position in bidirectional mode, which may cause minor oscillations at the start of tests that begin near neutral. This behavior is visible in the telemetry data and should be accounted for when interpreting bidirectional test results.
+- **Slow-drift analog faults:** the derivative threshold `|ADC_t - ADC_{t-1}| ≥ 512` detects abrupt open/short transitions (`100%`) while avoiding human false positives (`0/10`), but does not detect slow floating-pin drift (`0/20`). Hardware pull-down/redundancy is recommended for safety-critical setups.
+- **Open-loop command bench:** the microcontroller does not read ESC bus voltage, current, temperature, or RPM internally; mechanical/electrical load characterization relies on external instrumentation (or future I2C/UART sensor integration).
+- **DShot CPU overhead on 8-bit AVR:** Timer3 ISR transmission consumes ~6% (DShot300) to ~12% (DShot150) CPU on the 16 MHz ATmega2560, precluding DShot600+ or bidirectional DShot telemetry without migrating to an ARM/DMA microcontroller.
+- **Edge ringing at 300 kHz:** long bench jumpers without series damping showed narrow overshoot/undershoot spikes (`5.7 V / -1.6 V`) on DShot300 with the ESC connected (no bit/CRC errors); a **`100–220 Ω` series resistor** at pin `D8` and a tight twisted GND return are recommended for future PCB revisions.
+- **Software reset via `setup()` & no EEPROM:** pressing `D23` invokes `setup()` after stopping timers (`saidaParar()`) rather than a hardware MCU reset, and menu choices are not stored in EEPROM across power cycles.
+- **Single serial port access:** close the Arduino IDE Serial Monitor before running `ensaios.py` or `aquisicao.py`.
